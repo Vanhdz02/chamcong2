@@ -1,0 +1,128 @@
+name: Build IPA
+
+# Chạy thủ công: tab Actions > Build IPA > Run workflow.
+# Cần các secret sau (Settings > Secrets and variables > Actions):
+#   IOS_CERT_P12_BASE64         chứng chỉ ký (.p12) mã hóa Base64
+#   IOS_CERT_PASSWORD           mật khẩu của file .p12
+#   IOS_PROVISION_PROFILE_BASE64 file .mobileprovision mã hóa Base64
+#   IOS_TEAM_ID                 Team ID (10 ký tự) trong Apple Developer
+#   IOS_BUNDLE_ID               Bundle ID đã đăng ký, trùng với provisioning profile
+# Biến (Variables, không bắt buộc):
+#   IOS_EXPORT_METHOD           development | ad-hoc | app-store-connect (mặc định: ad-hoc)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+      TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD || 'ad-hoc' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check required secrets
+        env:
+          CERT: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          PROFILE: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          for v in BUNDLE_ID TEAM_ID CERT PROFILE; do
+            if [ -z "${!v}" ]; then echo "::error::Thiếu secret cho $v"; exit 1; fi
+          done
+
+      - name: Create Capacitor iOS project
+        run: |
+          mkdir apk-build
+          cd apk-build
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6 @capacitor/filesystem@6 @capacitor/share@6
+          cp -r ../web www
+          npx cap init "Chấm Công" "$BUNDLE_ID" --web-dir www
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Import certificate and provisioning profile
+        env:
+          CERT_P12: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          echo "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+          SIGN_ID=$(security find-identity -v -p codesigning "$KEYCHAIN" | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          echo "SIGN_ID=$SIGN_ID" >> "$GITHUB_ENV"
+          echo "Profile: $PROFILE_NAME"
+          echo "Signing identity: $SIGN_ID"
+
+      - name: Configure manual signing for the App target
+        working-directory: apk-build/ios/App
+        run: |
+          sed -i '' "s|CODE_SIGN_STYLE = Automatic;|CODE_SIGN_STYLE = Manual; DEVELOPMENT_TEAM = $TEAM_ID; PROVISIONING_PROFILE_SPECIFIER = \"$PROFILE_NAME\"; CODE_SIGN_IDENTITY = \"$SIGN_ID\";|g" App.xcodeproj/project.pbxproj
+          grep -c "CODE_SIGN_STYLE = Manual" App.xcodeproj/project.pbxproj
+
+      - name: Archive
+        working-directory: apk-build/ios/App
+        run: |
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" archive
+
+      - name: Export IPA
+        working-directory: apk-build/ios/App
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>$EXPORT_METHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict><key>$BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$RUNNER_TEMP"/export/*.ipa "$GITHUB_WORKSPACE/out/"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: cham-cong-ipa
+          path: out/*.ipa
+          if-no-files-found: error
+
+      - name: Cleanup keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision"
